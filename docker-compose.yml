@@ -1,0 +1,125 @@
+# ╔══════════════════════════════════════════════════════════════════════╗
+# ║  OFFICE BIFROST STACK  v2.0                                         ║
+# ║  Services: bifrost-gateway | bifrost-sync | redis                   ║
+# ╚══════════════════════════════════════════════════════════════════════╝
+#
+# DIRECTORY STRUCTURE expected on your machine:
+#   ./bifrost-data/          ← shared volume (config.json lives here)
+#   ./sync/sync_service.py   ← the Python sync service
+#   ./sync/requirements.txt  ← pip deps for sync service
+#   .env                     ← DATABASE_URL and other secrets
+#
+# QUICK START:
+#   cp .env.example .env       # fill in your DB URL
+#   mkdir -p bifrost-data
+#   docker compose up -d
+#   docker compose logs -f
+
+version: "3.9"
+
+# ── Shared network ──────────────────────────────────────────────────────
+networks:
+  bifrost-net:
+    driver: bridge
+
+# ── Volumes ─────────────────────────────────────────────────────────────
+volumes:
+  bifrost-data:    # Bifrost config.db, logs.db, config.json
+  redis-data:      # Redis cache persistence
+
+services:
+
+  # ────────────────────────────────────────────────────────────────────
+  # 1. BIFROST GATEWAY
+  #    Public LLM proxy — agents talk to this
+  # ────────────────────────────────────────────────────────────────────
+  bifrost:
+    image: maximhq/bifrost:latest
+    container_name: bifrost-gateway
+    restart: unless-stopped
+    networks: [bifrost-net]
+
+    ports:
+      - "8080:8080"    # LLM API  →  http://localhost:8080/v1/chat/completions
+                       # Web UI   →  http://localhost:8080
+
+    environment:
+      APP_PORT:  "8080"
+      APP_HOST:  "0.0.0.0"
+      LOG_LEVEL: "info"
+      LOG_STYLE: "pretty"
+
+    volumes:
+      # Named volume shared with sync service (config.json written here)
+      - bifrost-data:/app/data
+
+    healthcheck:
+      test:         ["CMD", "wget", "-qO-", "http://localhost:8080/health"]
+      interval:     30s
+      timeout:      10s
+      retries:      3
+      start_period: 15s
+
+    # Sync service must start first so config.json exists before Bifrost reads it
+    depends_on:
+      sync:
+        condition: service_healthy
+
+
+  # ────────────────────────────────────────────────────────────────────
+  # 2. BIFROST SYNC SERVICE
+  #    Polls PostgreSQL, writes config.json, restarts Bifrost when needed
+  # ────────────────────────────────────────────────────────────────────
+  sync:
+    build:
+      context: ./sync
+      dockerfile: Dockerfile
+    container_name: bifrost-sync
+    restart: unless-stopped
+    networks: [bifrost-net]
+
+    ports:
+      - "9000:9000"    # Sync health API → http://localhost:9000/status
+
+    environment:
+      DATABASE_URL:       "${DATABASE_URL}"          # from .env
+      BIFROST_DATA_DIR:   "/bifrost-data"
+      BIFROST_CONTAINER:  "bifrost-gateway"
+      BIFROST_MODELS:     "llama3:8b,qwen2.5:7b"
+      SYNC_INTERVAL_SEC:  "60"
+      STALE_PING_MINUTES: "5"
+      HEALTH_PORT:        "9000"
+      MAX_RETRIES:        "3"
+      TIMEOUT_MS:         "30000"
+
+    volumes:
+      # Mount the same named volume so sync can write config.json into it
+      - bifrost-data:/bifrost-data
+      # Mount Docker socket so sync can restart the Bifrost container
+      - /var/run/docker.sock:/var/run/docker.sock
+
+    healthcheck:
+      test:         ["CMD", "wget", "-qO-", "http://localhost:9000/health"]
+      interval:     20s
+      timeout:      5s
+      retries:      3
+      start_period: 10s
+
+
+  # ────────────────────────────────────────────────────────────────────
+  # 3. REDIS  (optional — enables persistent semantic caching in Bifrost)
+  #    Remove this service if you prefer in-memory cache only
+  # ────────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: bifrost-redis
+    restart: unless-stopped
+    networks: [bifrost-net]
+    volumes:
+      - redis-data:/data
+    command: redis-server --save 60 1 --loglevel warning
+    healthcheck:
+      test:     ["CMD", "redis-cli", "ping"]
+      interval: 15s
+      timeout:  5s
+      retries:  3

@@ -1,0 +1,8 @@
+{
+  "cache": {
+    "enabled": true,
+    "type": "in-memory",       
+    "ttl_seconds": 3600,       
+    "max_size": 1000         
+  }
+}
